@@ -49,3 +49,52 @@ sudo docker compose pull && sudo docker compose up -d
 # exist, because Docker creates the docker zone the policies refer to. See
 # README.md, "Host firewall".
 sudo "$BASEDIR/firewall/configure" || die "Failed to configure the host firewall"
+
+# --- NAS backup (backup/immich-nas-backup); see README.md, "NAS backup".
+# After the firewall, whose egress table allows SSH to the NAS.
+env_value() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
+
+NAS_KEY="$BASEDIR/ssh/id_immich_nas"
+if [ ! -f "$NAS_KEY" ]; then
+    install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
+    ssh-keygen -q -t ed25519 -N '' -C "immich-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+fi
+
+UPLOAD_LOCATION=$(env_value UPLOAD_LOCATION)
+[ -n "$UPLOAD_LOCATION" ] || die "UPLOAD_LOCATION is not set in .env"
+# Relative to the checkout, as docker compose reads it.
+case "$UPLOAD_LOCATION" in
+    /*) ;;
+    *) UPLOAD_LOCATION="$BASEDIR/$UPLOAD_LOCATION" ;;
+esac
+UPLOAD_LOCATION=$(readlink -f "$UPLOAD_LOCATION")
+# Defaults: keep in sync with backup/immich-nas-backup (and, for the host,
+# firewall/configure).
+PHOTOS_NAS_HOST=$(env_value PHOTOS_NAS_HOST)
+PHOTOS_NAS_USER=$(env_value PHOTOS_NAS_USER)
+PHOTOS_NAS_PATH=$(env_value PHOTOS_NAS_PATH)
+
+sudo install -m 755 "$BASEDIR/backup/immich-nas-backup" /usr/local/bin/immich-nas-backup || die "Failed to install the NAS backup script"
+sudo install -d -m 755 /etc/credfeto-photos || die "Failed to create /etc/credfeto-photos"
+printf 'UPLOAD_LOCATION=%s\nPHOTOS_NAS_HOST=%s\nPHOTOS_NAS_USER=%s\nPHOTOS_NAS_PATH=%s\n' \
+    "$UPLOAD_LOCATION" \
+    "${PHOTOS_NAS_HOST:-192.168.220.18}" \
+    "${PHOTOS_NAS_USER:-bk-immich}" \
+    "${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}" |
+    sudo tee /etc/credfeto-photos/immich-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
+sed -e "s|@REPO_DIR@|$BASEDIR|" \
+    -e "s|@UPLOAD_LOCATION@|$UPLOAD_LOCATION|" \
+    "$BASEDIR/systemd/immich-nas-backup.service" |
+    sudo tee /etc/systemd/system/immich-nas-backup.service > /dev/null || die "Failed to install immich-nas-backup.service"
+sudo install -m 644 "$BASEDIR/systemd/immich-nas-backup.timer" /etc/systemd/system/immich-nas-backup.timer || die "Failed to install immich-nas-backup.timer"
+sudo systemctl daemon-reload
+sudo systemctl enable immich-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable immich-nas-backup.timer"
+# restart, not just enable --now: an already-active timer keeps its old
+# schedule otherwise.
+sudo systemctl restart immich-nas-backup.timer || die "Failed to start immich-nas-backup.timer"
+
+echo
+echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
+cat "$NAS_KEY.pub"

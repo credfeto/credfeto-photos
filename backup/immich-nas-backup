@@ -1,0 +1,116 @@
+#!/bin/sh
+
+# Copies the Immich originals and Immich's own DB dumps to the NAS (nas-02)
+# whenever it is online. The NAS only powers on on Saturdays, so most runs
+# find it off and stop after a 5 second probe.
+#
+# Runs as root from immich-nas-backup.timer (every 30 minutes), which
+# ../update installs. Root, because the files belong to the Immich container.
+# The settings come from the unit's EnvironmentFile, which ../update writes
+# from ../.env; the SSH key comes from the unit's LoadCredential=.
+#
+# Each run:
+#   1. stops if the last successful run was less than 6 hours ago, so the
+#      copy runs once per Saturday window, not every 30 minutes;
+#   2. stops with "NAS offline, skipped" (exit 0) if the NAS does not accept
+#      a TCP connection on port 22 within 5 seconds;
+#   3. rsyncs library/, upload/, profile/ and backups/ from UPLOAD_LOCATION
+#      to PHOTOS_NAS_USER@PHOTOS_NAS_HOST:PHOTOS_NAS_PATH/. Nothing is ever
+#      deleted on the NAS (no --delete). thumbs/ and encoded-video/ are not
+#      copied: Immich regenerates them.
+
+set -eu
+
+die() {
+    if [ -t 2 ]; then
+        printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
+    else
+        printf '\n✗ %s\n' "$*" >&2
+    fi
+    exit 1
+}
+
+success() {
+    if [ -t 1 ]; then
+        printf '\n\033[32m✓\033[0m %s\n' "$*"
+    else
+        printf '\n✓ %s\n' "$*"
+    fi
+}
+
+info() {
+    if [ -t 1 ]; then
+        printf '\n\033[32m→\033[0m %s\n' "$*"
+    else
+        printf '\n→ %s\n' "$*"
+    fi
+}
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+# Defaults match ../update, which writes the values into the EnvironmentFile.
+NAS_HOST="${PHOTOS_NAS_HOST:-192.168.220.18}"
+NAS_USER="${PHOTOS_NAS_USER:-bk-immich}"
+NAS_PATH="${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}"
+SOURCE="${UPLOAD_LOCATION:-}"
+[ -n "${SOURCE}" ] || die "UPLOAD_LOCATION is not set"
+[ -d "${SOURCE}" ] || die "UPLOAD_LOCATION ${SOURCE} is not a directory"
+
+STATE_DIR="${STATE_DIRECTORY:-/var/lib/immich-nas-backup}"
+LAST_SUCCESS_FILE="${STATE_DIR}/last-success"
+KNOWN_HOSTS="${STATE_DIR}/known_hosts"
+KEY="${CREDENTIALS_DIRECTORY:-/nonexistent}/id_immich_nas"
+MIN_INTERVAL_SECONDS=21600
+PROBE_TIMEOUT_SECONDS=5
+
+# --- 1. At most one copy per 6 hours.
+NOW="$(date +%s)"
+LAST="$(cat "${LAST_SUCCESS_FILE}" 2> /dev/null || true)"
+case "${LAST}" in
+    '' | *[!0-9]*) LAST=0 ;;
+esac
+if [ $((NOW - LAST)) -lt "${MIN_INTERVAL_SECONDS}" ]; then
+    info "Last successful run less than 6 hours ago, skipped"
+    exit 0
+fi
+
+# --- 2. Is the NAS up? A plain TCP connect, so a NAS that is off is not
+# confused with an SSH or rsync failure.
+if ! python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], 22), float(sys.argv[2])).close()' \
+    "${NAS_HOST}" "${PROBE_TIMEOUT_SECONDS}" > /dev/null 2>&1; then
+    info "NAS offline, skipped"
+    exit 0
+fi
+
+[ -r "${KEY}" ] || die "SSH key ${KEY} is missing; run ./update"
+
+# --- 3. Copy. Only the directories that exist: profile/ appears only once a
+# user sets a profile picture.
+set --
+for DIR in library upload profile backups; do
+    if [ -d "${SOURCE}/${DIR}" ]; then
+        set -- "$@" "${SOURCE}/${DIR}"
+    else
+        info "${SOURCE}/${DIR} does not exist, not copied"
+    fi
+done
+[ "$#" -gt 0 ] || die "nothing to copy in ${SOURCE}"
+
+# -F none: root's home is hidden by ProtectHome, and no user ssh config should
+# apply anyway. The NAS's host key is learned on the first run and checked on
+# every later one.
+SSH="ssh -F none -i ${KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${KNOWN_HOSTS} -o ConnectTimeout=${PROBE_TIMEOUT_SECONDS} -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
+
+info "Copying $* to ${NAS_USER}@${NAS_HOST}:${NAS_PATH}/"
+RC=0
+rsync -a --partial --inplace --no-owner --no-group -e "${SSH}" "$@" "${NAS_USER}@${NAS_HOST}:${NAS_PATH}/" || RC=$?
+case "${RC}" in
+    0) ;;
+    # Source files vanished mid-run (Immich deleted or moved them): the rest
+    # was copied.
+    24) info "Some source files vanished during the copy" ;;
+    *) die "rsync failed (exit ${RC}); will retry on the next run" ;;
+esac
+
+printf '%s\n' "${NOW}" > "${LAST_SUCCESS_FILE}"
+success "Copied to ${NAS_USER}@${NAS_HOST}:${NAS_PATH}/"

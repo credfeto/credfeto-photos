@@ -132,6 +132,10 @@ install -m 644 "${SCRIPT_DIR}/photos-firewall-sync.timer" /etc/systemd/system/ph
 # that no run picks up stale ones. Keep the paths in sync with firewall/egress.
 install -d -m 755 /var/lib/credfeto-photos
 printf '%s\n' "${ENFORCE}" > /var/lib/credfeto-photos/egress-enforce
+# The NAS that backup/immich-nas-backup copies to over SSH. The default
+# matches ../update and backup/immich-nas-backup.
+NAS_HOST="$(env_value PHOTOS_NAS_HOST)"
+printf '%s\n' "${NAS_HOST:-192.168.220.18}" > /var/lib/credfeto-photos/egress-nas-host
 
 systemctl daemon-reload
 systemctl enable photos-ingress-firewall.service > /dev/null 2>&1

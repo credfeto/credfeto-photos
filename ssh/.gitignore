@@ -1,0 +1,3 @@
+# The NAS backup key (created by ../update); never commit it.
+*
+!.gitignore
