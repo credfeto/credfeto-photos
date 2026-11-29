@@ -14,11 +14,11 @@ Watchtower removes old images after updating (`WATCHTOWER_CLEANUP=true`) and upd
 
 `update` runs `firewall/configure`, which locks the photos host down for ingress and egress, the same way as the DNS, monitoring and key servers:
 
-| Filter                                 | Traffic                     | Allowed                                                                                                                                                                       |
-|----------------------------------------|-----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `pho_ingress` (nftables)               | LAN -> published port       | Immich (tcp 2283) from the reverse proxies only, since the web UI and the phone apps use `photos.markridgwell.com` through Traefik                                            |
-| `host_out` (nftables `pho_egress`)     | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
-| `docker_fwd` (nftables `pho_egress`)   | containers -> outside world | DNS, HTTPS to the proxies, GitHub (Immich's release check), Hugging Face (machine learning model downloads), ghcr.io, Docker Hub and Cloudflare (Watchtower)                 |
+| Filter                               | Traffic                     | Allowed                                                                                                                                                                                                             |
+|--------------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `pho_ingress` (nftables)             | LAN -> published port       | Immich (tcp 2283) from the reverse proxies only, since the web UI and the phone apps use `photos.markridgwell.com` through Traefik                                                                                  |
+| `host_out` (nftables `pho_egress`)   | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, SSH (rsync) to the NAS, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
+| `docker_fwd` (nftables `pho_egress`) | containers -> outside world | DNS, HTTPS to the proxies, GitHub (Immich's release check), Hugging Face (machine learning model downloads), ghcr.io, Docker Hub and Cloudflare (Watchtower)                                                        |
 
 SSH to the host is left to the host's base configuration. Postgres, Redis and the machine learning service are only reached over the compose network and publish no ports.
 
@@ -26,8 +26,8 @@ Ingress is an nftables table of its own (`firewall/ingress.nft.template`, loaded
 
 Two timers keep it current:
 
-* `photos-egress-refresh.timer` (30 seconds after boot, then every 10 minutes) rebuilds the table's address sets for destinations without a stable address: names resolved from DNS (a name that does not resolve keeps its last good addresses), plus GitHub's and Cloudflare's published ranges (`firewall/github-egress-ranges` and `firewall/cloudflare-egress-ranges`). It only loads the table when it differs from the loaded one.
-* `photos-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. Container changes still wait for `update`.
+- `photos-egress-refresh.timer` (30 seconds after boot, then every 10 minutes) rebuilds the table's address sets for destinations without a stable address: names resolved from DNS (a name that does not resolve keeps its last good addresses), plus GitHub's and Cloudflare's published ranges (`firewall/github-egress-ranges` and `firewall/cloudflare-egress-ranges`). It only loads the table when it differs from the loaded one.
+- `photos-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. Container changes still wait for `update`.
 
 The `Repo: Update egress ranges` workflow regenerates the two range files daily and commits any change to main, refusing a list that has shrunk by more than a fifth.
 
@@ -42,3 +42,32 @@ then set `PHOTOS_FIREWALL_ENFORCE=true` and run `./update`. Check `curl -fsS htt
 ```sh
 sudo nft list table inet pho_egress
 ```
+
+## NAS backup
+
+`immich-nas-backup.timer` runs `backup/immich-nas-backup` every 30 minutes. It copies Immich's media to the NAS (nas-02) whenever it is online, so the copy runs on Saturdays, when the NAS is powered on. Each run:
+
+1. Skips straight away if the last successful copy was less than 6 hours ago (`/var/lib/immich-nas-backup/last-success`), so it copies once per Saturday window.
+2. Tries a TCP connection to the NAS on port 22, with a 5 second timeout. If that fails, it logs `NAS offline, skipped` and exits successfully.
+3. Runs `rsync -a --partial --inplace --no-owner --no-group` over SSH from `UPLOAD_LOCATION` to `PHOTOS_NAS_USER@PHOTOS_NAS_HOST:PHOTOS_NAS_PATH/`.
+
+What is copied: `library/` (the originals), `upload/`, `profile/` and `backups/` (Immich's own nightly database dumps), including Immich's `.immich` marker files. `thumbs/` and `encoded-video/` are not copied, because Immich regenerates them. Nothing is ever deleted on the NAS: a file removed from Immich stays in the backup.
+
+Settings in `.env` (optional; the defaults apply when they are unset):
+
+| Setting           | Default                  | Meaning                                          |
+|-------------------|--------------------------|--------------------------------------------------|
+| `PHOTOS_NAS_HOST` | `192.168.220.18`         | The NAS; the host firewall allows SSH to it      |
+| `PHOTOS_NAS_USER` | `bk-immich`              | The DSM user, with write access to the path only |
+| `PHOTOS_NAS_PATH` | `/volume2/Photos/Immich` | Where the copy goes                              |
+
+`update` installs and enables the units. The first time, it creates the SSH key `ssh/id_immich_nas` (ed25519, never committed) and prints its public half. Add that line to `bk-immich`'s `~/.ssh/authorized_keys` on the NAS (the DSM rsync service must be enabled). The service passes the key in with `LoadCredential=` and learns the NAS's host key on its first connection (`/var/lib/immich-nas-backup/known_hosts`). To print the public key again: `cat ssh/id_immich_nas.pub`.
+
+To run it by hand (the 6-hour rule still applies; delete `/var/lib/immich-nas-backup/last-success` to force a copy) and see the result:
+
+```sh
+sudo systemctl start immich-nas-backup
+sudo journalctl -u immich-nas-backup --since -1h
+```
+
+The service runs as root, because the files belong to the Immich container, with the file system read-only apart from its state directory. A run has no time limit: the first copy is about 90G.

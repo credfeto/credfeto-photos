@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy Immich to the NAS every 30 minutes, whenever it is online
+
+[Timer]
+# Cheap while the NAS is off (a 5 second probe), and the script itself skips
+# a run within 6 hours of the last successful copy.
+OnCalendar=*:0/30
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,31 @@
+[Unit]
+Description=Copy the Immich originals and DB dumps to the NAS when it is online
+Wants=network-online.target
+After=network-online.target
+
+# ../update installs this with the @...@ placeholders filled in from ../.env.
+[Service]
+Type=oneshot
+# Root: the files belong to the Immich container's user.
+User=root
+ExecStart=/usr/local/bin/immich-nas-backup
+EnvironmentFile=/etc/credfeto-photos/immich-nas-backup.env
+LoadCredential=id_immich_nas:@REPO_DIR@/ssh/id_immich_nas
+# last-success and known_hosts.
+StateDirectory=immich-nas-backup
+StateDirectoryMode=0700
+# The first copy is about 90G: never kill a run for taking too long.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadOnlyPaths=@UPLOAD_LOCATION@
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
