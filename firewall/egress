@@ -25,6 +25,7 @@ anything else only logs them ("pho-egress-unmatched: " and
 "pho-egress-docker-unmatched: ", 30 a minute) and lets them through.
 """
 
+import fcntl
 import ipaddress
 import json
 import os
@@ -203,8 +204,10 @@ def gather_sets():
             log(f"{path} unreadable ({e}); {slug} is empty")
             sets[slug] = ([], [])
     os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = CACHE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    # Unique temp name: a fixed ".tmp" let two concurrent runs replace each
+    # other's file and fail with FileNotFoundError.
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(resolved, f, indent=1, sort_keys=True)
     os.replace(tmp, CACHE_FILE)
     return sets
@@ -387,10 +390,8 @@ def loaded():
     return text
 
 
-def main():
-    """Renders the table and loads it if it differs from the loaded one."""
-    if os.geteuid() != 0:
-        sys.exit("egress: must run as root")
+def apply_ruleset():
+    """Render the table and load it if it differs from the loaded one."""
     try:
         with open(ENFORCE_FILE, encoding="utf-8") as f:
             enforce = f.read().strip() == "true"
@@ -425,6 +426,19 @@ def main():
     os.replace(path, LOADED_FILE)
     mode = "enforcing" if enforce else "observation mode"
     log(f"loaded table inet {TABLE} ({mode})")
+
+
+def main():
+    """Entry point: as root, apply the ruleset with runs serialised."""
+    if os.geteuid() != 0:
+        sys.exit("egress: must run as root")
+    # The refresh timer and the firewall sync can start in the same second;
+    # serialise runs so they don't race over the cache and the loaded table.
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock_path = os.path.join(STATE_DIR, "egress.lock")
+    with open(lock_path, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apply_ruleset()
 
 
 if __name__ == "__main__":
