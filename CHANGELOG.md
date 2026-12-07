@@ -18,6 +18,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Added .ai-instructions and ai/local/index.md from cs-template standard
 - Nightly-style rsync of Immich originals and DB dumps to the NAS when it is online
 ### Fixed
+- nginx and certificate host names come from PHOTOS_HOSTNAMES in .env; the retired name is removed
 - egress takes a lock and uses a unique temp file, so concurrent runs no longer FileNotFoundError
 - `./update` re-runs itself after `git pull`, so changes to it take effect on the same run
 ### Changed

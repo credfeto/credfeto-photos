@@ -10,6 +10,19 @@ Watchtower removes old images after updating (`WATCHTOWER_CLEANUP=true`) and upd
 - The format has 6 fields, seconds first: `second minute hour day month weekday`.
 - To override it, set `WATCHTOWER_SCHEDULE` in the project's `.env`, for example `WATCHTOWER_SCHEDULE="0 7 * * * *"`.
 
+## Host names and certificate
+
+The names the site is served under come from `PHOTOS_HOSTNAMES` in `.env` (full names, comma separated; see `.env.example`). No host name is kept in the repository. `update` runs `nginx/configure`, which:
+
+- renders `nginx/nginx.conf` from `nginx/nginx.conf.template`, with the names as `server_name`;
+- regenerates the self-signed certificate (`certs/generate`) when its subjectAltName no longer matches the list, or when there is none yet.
+
+The rendered `nginx.conf`, the OpenSSL config and the certificate files are generated per host and not tracked. After the certificate changes, trust it again with `certs/trust-certs`. Check it with:
+
+```sh
+openssl x509 -noout -ext subjectAltName -in certs/photos.local.crt
+```
+
 ## Host firewall
 
 `update` runs `firewall/configure`, which locks the photos host down for ingress and egress, the same way as the DNS, monitoring and key servers:
