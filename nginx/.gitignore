@@ -1,0 +1,2 @@
+# nginx.conf is rendered from nginx.conf.template by nginx/configure.
+nginx.conf

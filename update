@@ -98,3 +98,6 @@ sudo systemctl restart immich-nas-backup.timer || die "Failed to start immich-na
 echo
 echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
 cat "$NAS_KEY.pub"
+
+# --- nginx host names and certificate: rendered from PHOTOS_HOSTNAMES in .env.
+"$BASEDIR/nginx/configure" || die "Failed to render the nginx host names and certificate"
