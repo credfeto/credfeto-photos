@@ -75,7 +75,7 @@ jobs:
           git diff --stat -- "${DIR}"
 
       - name: "Commit changes to main"
-        uses: stefanzweifel/git-auto-commit-action@d0b01107b5db882071f96de5dd4b54961ea93f4c # v7.2.1
+        uses: stefanzweifel/git-auto-commit-action@4dc6a2eaa28d93d9006234eba20f1ae71db6dced # v7.3.0
         with:
           commit_message: "[Actions] Updated the photos host egress ranges (GitHub, Cloudflare)"
           branch: "main"
