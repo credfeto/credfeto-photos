@@ -1,0 +1,49 @@
+#! /bin/sh
+# Render nginx/nginx.conf from nginx.conf.template with the host names in
+# PHOTOS_HOSTNAMES (.env), and regenerate the certificate when its
+# subjectAltName no longer matches that list. Safe to re-run.
+
+die() {
+    echo
+    echo "$@"
+    exit 1
+}
+
+BASEDIR=$(dirname "$(dirname "$(readlink -f "$0")")")
+ENV_FILE="$BASEDIR/.env"
+[ -f "$ENV_FILE" ] || die "Missing $ENV_FILE"
+
+env_value() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
+
+HOSTNAMES=$(env_value PHOTOS_HOSTNAMES | tr ',' ' ')
+[ -n "$(echo "$HOSTNAMES" | tr -d ' ')" ] || die "PHOTOS_HOSTNAMES is not set in .env (see .env.example)"
+
+# Normalise: one space between names, sorted, no duplicates.
+HOSTNAMES=$(for NAME in $HOSTNAMES; do echo "$NAME"; done | sort -u | tr '\n' ' ' | sed 's/ $//')
+for NAME in $HOSTNAMES; do
+    echo "$NAME" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || die "Invalid host name in PHOTOS_HOSTNAMES: $NAME"
+done
+
+TEMPLATE="$BASEDIR/nginx/nginx.conf.template"
+CONF="$BASEDIR/nginx/nginx.conf"
+sed "s|@SERVER_NAMES@|$HOSTNAMES|" "$TEMPLATE" > "$CONF.tmp" || die "Failed to render $CONF"
+if cmp -s "$CONF.tmp" "$CONF"; then
+    rm -f "$CONF.tmp"
+else
+    mv "$CONF.tmp" "$CONF" || die "Failed to write $CONF"
+    echo "Rendered $CONF for: $HOSTNAMES"
+fi
+
+CRT="$BASEDIR/certs/photos.local.crt"
+CURRENT=""
+if [ -f "$CRT" ]; then
+    CURRENT=$(openssl x509 -noout -ext subjectAltName -in "$CRT" 2>/dev/null |
+        tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | sort -u | tr '\n' ' ' | sed 's/ $//')
+fi
+if [ "$CURRENT" != "$HOSTNAMES" ]; then
+    echo "Certificate names '${CURRENT:-none}' differ from '$HOSTNAMES': regenerating"
+    # shellcheck disable=SC2086 # one argument per host name
+    "$BASEDIR/certs/generate" $HOSTNAMES || die "Failed to regenerate the certificate"
+fi

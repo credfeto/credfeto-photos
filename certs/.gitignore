@@ -1,0 +1,6 @@
+# Generated per host by certs/generate from PHOTOS_HOSTNAMES in .env.
+openssl-custom.cnf
+*.crt
+*.key
+*.pem
+*.pfx
