@@ -20,6 +20,7 @@ fi
 [ -d "/data/photos/library" ] || sudo mkdir -p /data/photos/library
 [ -d "/data/photos/db" ] || sudo mkdir -p /data/photos/db
 [ -d "/data/photos/models" ] || sudo mkdir -p /data/photos/models
+[ -d "$BASEDIR/cache" ] || sudo mkdir -p "$BASEDIR/cache"
 
 
 sudo docker volume create \

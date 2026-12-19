@@ -2,6 +2,13 @@
 
 Immich Docker Compose config
 
+## Immich version
+
+- Immich: both Immich images use `${IMMICH_VERSION:-v4}`, so the repository chooses the major version and Watchtower only takes v4 releases. Leave `IMMICH_VERSION` out of `.env` so this default applies. The mobile apps must be v3 or newer to talk to a v4 server.
+- Database: PostgreSQL 19, as `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade` pinned by digest. The `-upgrade` image upgrades an older Postgres data directory in place when it starts, and it is fine to keep running it afterwards. Take a fresh `pg_dumpall` before changing the database image.
+- Cache: `cache/` in the checkout is mounted as `/cache` in `immich_server`, for ephemeral data Immich can download again (reverse geocoding data, for example). `update` creates it and git ignores its contents.
+- Passkeys: turn on passkey login in Administration > Settings > Authentication. Each user then registers a passkey under User Settings > Passkeys, and the login page shows "Login with passkey".
+
 ## Watchtower update schedule
 
 Watchtower removes old images after updating (`WATCHTOWER_CLEANUP=true`) and updates on the cron schedule `WATCHTOWER_SCHEDULE`.
