@@ -14,5 +14,4 @@ This is an index of local instructions that apply to just this project.
 
 ## Instruction Files
 <!-- Locally Maintained -->
-
 * [Docker](docker.instructions.md): container data and cache volumes
