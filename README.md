@@ -11,7 +11,7 @@ Immich Docker Compose config
   IMMICH_VERSION=v4
   ```
 
-- Database: PostgreSQL 19, as `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade` pinned by digest. The `-upgrade` image upgrades an older Postgres data directory in place when it starts, and it is fine to keep running it afterwards. Take a fresh `pg_dumpall` before changing the database image.
+- Database: PostgreSQL 19, as `ghcr.io/immich-app/postgres:19-vectorchord1.5.0` pinned by digest. The cluster lives in `/data/photos/db/19`: the `immich-database-data` volume is mounted on `/var/lib/postgresql` and `PGDATA` is set to `/var/lib/postgresql/19` (not the image default `/var/lib/postgresql/19/docker`, which would start an empty cluster). `/data/photos/db/14.bak` is the archived Postgres 14 cluster. For a future major Postgres version, run that version's `-upgrade` image once to convert the cluster, then switch to the plain tag with `PGDATA` moved to the new version's directory (check it with `show data_directory` before switching). Take a fresh `pg_dumpall` before changing the database image.
 - Cache: the external volume `immich-server-cache` (`/data/photos/cache`) is mounted as `/cache` in `immich_server`, for ephemeral data Immich can download again (reverse geocoding data, for example). It needs no backup.
 - Passkeys: turn on passkey login in Administration > Settings > Authentication. Each user then registers a passkey under User Settings > Passkeys, and the login page shows "Login with passkey".
 

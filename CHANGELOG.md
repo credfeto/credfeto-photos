@@ -21,6 +21,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - egress takes a lock and uses a unique temp file, so concurrent runs no longer FileNotFoundError
 - `./update` re-runs itself after `git pull`, so changes to it take effect on the same run
 ### Changed
+- Postgres: plain 19 image, keeping the existing cluster in /data/photos/db/19 via PGDATA
 - Enabled immich-server healthcheck, matching upstream's v3.0.0 docker-compose.yml
 - Watchtower cleans up old images and updates on an overridable WATCHTOWER_SCHEDULE
 - Host egress firewall is one atomically loaded nftables table instead of firewalld policies
