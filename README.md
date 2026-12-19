@@ -2,6 +2,32 @@
 
 Immich Docker Compose config
 
+## Immich version
+
+- Immich: both Immich images use `${IMMICH_VERSION:-release}`, so `IMMICH_VERSION` in the host's `.env` chooses the major version, and Watchtower only takes releases of that major version. The mobile apps must be v3 or newer to talk to a v4 server. The expected value in `.env`:
+
+  ```sh
+  # Immich major version for both Immich images
+  IMMICH_VERSION=v4
+  ```
+
+- Database: PostgreSQL 19, as `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade` pinned by digest. The `-upgrade` image upgrades an older Postgres data directory in place when it starts, and it is fine to keep running it afterwards. Take a fresh `pg_dumpall` before changing the database image.
+- Cache: the external volume `immich-server-cache` (`/data/photos/cache`) is mounted as `/cache` in `immich_server`, for ephemeral data Immich can download again (reverse geocoding data, for example). It needs no backup.
+- Passkeys: turn on passkey login in Administration > Settings > Authentication. Each user then registers a passkey under User Settings > Passkeys, and the login page shows "Login with passkey".
+
+## Storage
+
+Every container mount apart from `/etc/localtime` is an external named Docker volume. `update` creates each one with the local driver, bind-backed to a directory under `/data/photos`:
+
+| Volume                 | Directory              | Mounted in                           |
+|------------------------|------------------------|--------------------------------------|
+| `immich-photo-data`    | `/data/photos/library` | `immich_server` (`/data`)            |
+| `immich-database-data` | `/data/photos/db`      | `immich_postgres`                    |
+| `immich-server-cache`  | `/data/photos/cache`   | `immich_server` (`/cache`)           |
+| `immich-model-cache`   | `/data/photos/models`  | `immich_machine_learning` (`/cache`) |
+
+Only the library has a disk of its own; the database, the model cache and the server cache are on the root disk. The upgrade to Immich v4 adds a few hundred MB of cache, briefly needs about twice the database size while Postgres 19 converts it, and downloads the v2 machine learning models (roughly 1-2 GB). Once smart search and face detection work again on v4, remove the old v1 models from `/data/photos/models` so only the active revision is kept.
+
 ## Watchtower update schedule
 
 Watchtower removes old images after updating (`WATCHTOWER_CLEANUP=true`) and updates on the cron schedule `WATCHTOWER_SCHEDULE`.
@@ -49,7 +75,7 @@ sudo nft list table inet pho_egress
 
 1. Skips straight away if the last successful copy was less than 6 hours ago (`/var/lib/immich-nas-backup/last-success`), so it copies once per Saturday window.
 2. Tries a TCP connection to the NAS on port 22, with a 5 second timeout. If that fails, it logs `NAS offline, skipped` and exits successfully.
-3. Runs `rsync -a --partial --inplace --no-owner --no-group` over SSH from `UPLOAD_LOCATION` to `PHOTOS_NAS_USER@PHOTOS_NAS_HOST:PHOTOS_NAS_PATH/`.
+3. Runs `rsync -a --partial --inplace --no-owner --no-group` over SSH from the library directory (`/data/photos/library`) to `PHOTOS_NAS_USER@PHOTOS_NAS_HOST:PHOTOS_NAS_PATH/`.
 
 What is copied: `library/` (the originals), `upload/`, `profile/` and `backups/` (Immich's own nightly database dumps), including Immich's `.immich` marker files. `thumbs/` and `encoded-video/` are not copied, because Immich regenerates them. Nothing is ever deleted on the NAS: a file removed from Immich stays in the backup.
 

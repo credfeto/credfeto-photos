@@ -77,6 +77,8 @@ DOMAINS = {
     "hf": "huggingface.co",
     "hflfs": "cdn-lfs.hf.co",
     "hfxet": "cas-bridge.xethub.hf.co",
+    "hfcas": "cas-server.xethub.hf.co",
+    "hfcdn": "us.aws.cdn.hf.co",
 }
 # Published ranges, shipped in the repo and regenerated daily by the
 # "Repo: Update egress ranges" workflow. slug -> file in RANGES_DIR.
@@ -102,7 +104,9 @@ HOST_HTTPS_SETS = [
 ]
 # immich-server checks api.github.com hourly for a new release; the machine
 # learning container downloads its models from Hugging Face (the site, its
-# LFS CDN and the Xet storage bridge) when a model is not in the cache yet;
+# LFS CDN, the Xet storage bridge, the Xet CAS server and the CDN its
+# file and Xet chunk downloads redirect to) when a model is not in the
+# cache yet;
 # Watchtower checks ghcr.io and Docker Hub for new images.
 CONTAINER_HTTPS_SETS = [
     "github",
@@ -116,6 +120,8 @@ CONTAINER_HTTPS_SETS = [
     "hf",
     "hflfs",
     "hfxet",
+    "hfcas",
+    "hfcdn",
 ]
 
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
