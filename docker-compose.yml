@@ -23,16 +23,14 @@ services:
 
   immich-server:
     container_name: immich_server
-    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v4}
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
     # extends:
     #   file: hwaccel.transcoding.yml
     #   service: cpu # set to one of [nvenc, quicksync, rkmpp, vaapi, vaapi-wsl] for accelerated transcoding
     volumes:
-      # Do not edit the next line. If you want to change the media storage location on your system, edit the value of UPLOAD_LOCATION in the .env file
-      - ${UPLOAD_LOCATION}:/data
-      # Ephemeral data Immich can download again (e.g. reverse geocoding);
-      # ignored by git and created by ./update.
-      - ./cache:/cache
+      - photo-data:/data
+      # Ephemeral data Immich can download again (e.g. reverse geocoding).
+      - server-cache:/cache
       - /etc/localtime:/etc/localtime:ro
     env_file:
       - .env
@@ -48,8 +46,8 @@ services:
   immich-machine-learning:
     container_name: immich_machine_learning
     # For hardware acceleration, add one of -[armnn, cuda, openvino] to the image tag.
-    # Example tag: ${IMMICH_VERSION:-v4}-cuda
-    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-v4}
+    # Example tag: ${IMMICH_VERSION:-release}-cuda
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}
     # extends: # uncomment this section for hardware acceleration - see https://immich.app/docs/features/ml-hardware-acceleration
     #   file: hwaccel.ml.yml
     #   service: cpu # set to one of [armnn, cuda, openvino, openvino-wsl] for accelerated inference - use the `-wsl` version for WSL2 where applicable
@@ -79,8 +77,7 @@ services:
       # Uncomment the DB_STORAGE_TYPE: 'HDD' var if your database isn't stored on SSDs
       # DB_STORAGE_TYPE: 'HDD'
     volumes:
-      # Do not edit the next line. If you want to change the database storage location on your system, edit the value of DB_DATA_LOCATION in the .env file
-      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+      - database-data:/var/lib/postgresql/data
     shm_size: 128mb
     restart: always
     healthcheck:
@@ -98,4 +95,8 @@ volumes:
 
   model-cache:
     name: immich-model-cache
+    external: true
+
+  server-cache:
+    name: immich-server-cache
     external: true

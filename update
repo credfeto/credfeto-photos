@@ -17,16 +17,19 @@ fi
 [ -f "$BASEDIR/.env" ] || die "Missing .env"
 
 
-[ -d "/data/photos/library" ] || sudo mkdir -p /data/photos/library
+# The Immich library; the immich-photo-data volume and the NAS backup source.
+PHOTOS_LIBRARY=/data/photos/library
+
+[ -d "$PHOTOS_LIBRARY" ] || sudo mkdir -p "$PHOTOS_LIBRARY"
 [ -d "/data/photos/db" ] || sudo mkdir -p /data/photos/db
 [ -d "/data/photos/models" ] || sudo mkdir -p /data/photos/models
-[ -d "$BASEDIR/cache" ] || sudo mkdir -p "$BASEDIR/cache"
+[ -d "/data/photos/cache" ] || sudo mkdir -p /data/photos/cache
 
 
 sudo docker volume create \
   --opt type=none \
   --opt o=bind \
-  --opt device=/data/photos/library \
+  --opt device="$PHOTOS_LIBRARY" \
   immich-photo-data
 
 
@@ -42,6 +45,13 @@ sudo docker volume create \
   --opt o=bind \
   --opt device=/data/photos/models \
   immich-model-cache
+
+
+sudo docker volume create \
+  --opt type=none \
+  --opt o=bind \
+  --opt device=/data/photos/cache \
+  immich-server-cache
 
 sudo docker compose pull && sudo docker compose up -d
 
@@ -63,14 +73,8 @@ if [ ! -f "$NAS_KEY" ]; then
     ssh-keygen -q -t ed25519 -N '' -C "immich-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
 fi
 
-UPLOAD_LOCATION=$(env_value UPLOAD_LOCATION)
-[ -n "$UPLOAD_LOCATION" ] || die "UPLOAD_LOCATION is not set in .env"
-# Relative to the checkout, as docker compose reads it.
-case "$UPLOAD_LOCATION" in
-    /*) ;;
-    *) UPLOAD_LOCATION="$BASEDIR/$UPLOAD_LOCATION" ;;
-esac
-UPLOAD_LOCATION=$(readlink -f "$UPLOAD_LOCATION")
+# The backup reads the library directory behind the immich-photo-data volume.
+UPLOAD_LOCATION=$(readlink -f "$PHOTOS_LIBRARY")
 # Defaults: keep in sync with backup/immich-nas-backup (and, for the host,
 # firewall/configure).
 PHOTOS_NAS_HOST=$(env_value PHOTOS_NAS_HOST)
