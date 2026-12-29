@@ -1,76 +1,127 @@
 #! /bin/sh
-BASEDIR=$(dirname "$(readlink -f "$0")")
+# Brings this host in line with the repo: pulls the checkout and the images,
+# starts the stack, and configures the host (firewall, NAS backup, the
+# photos-update.timer that runs this script every hour, nginx). Safe to
+# re-run, and quiet when nothing changed. Run it as a user with sudo or as
+# root; see README.md, "Updates".
+
+set -eu
+
+SELF=$(readlink -f "$0")
+BASEDIR=$(dirname "$SELF")
+# Keep in sync with systemd/photos-update.service.
+LOCK_FILE=/run/photos-update.lock
+# Exit code of flock -n when another run holds the lock.
+LOCK_BUSY=75
 
 die() {
-    echo
-    echo "$@"
+    echo >&2
+    echo "$@" >&2
     exit 1
 }
 
+# Every step needs root: re-run the whole script under sudo once (one
+# password prompt) rather than per step, so the lock below covers it all. No
+# sudo when already root (photos-update.service).
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$SELF" "$@"
+fi
+
+# One run at a time. photos-update.service runs this script under
+# flock -n "$LOCK_FILE" and sets PHOTOS_UPDATE_LOCKED=1; a run by hand takes
+# the same lock here.
+if [ "${PHOTOS_UPDATE_LOCKED:-}" != "1" ]; then
+    RC=0
+    PHOTOS_UPDATE_LOCKED=1 flock -n -E "$LOCK_BUSY" "$LOCK_FILE" "$SELF" "$@" || RC=$?
+    [ "$RC" -ne "$LOCK_BUSY" ] || die "Another ./update (or photos-update.service) is running; try again later"
+    exit "$RC"
+fi
+
+cd "$BASEDIR" || die "Failed to change to $BASEDIR"
+
+# Root's git refuses a checkout owned by someone else ("dubious ownership"),
+# and the timer has no SUDO_UID to vouch for it. Trust this checkout for
+# every git call of this run, including firewall/configure's.
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0="$BASEDIR"
+
+# Run git as the checkout's owner, so that a pull as root leaves no
+# root-owned files in .git to break the owner's own git use later.
+REPO_OWNER=$(stat -c %U "$BASEDIR/.git") || die "Failed to read the owner of $BASEDIR/.git"
+REPO_OWNER_HOME=$(getent passwd "$REPO_OWNER" | cut -d: -f6)
+[ -n "$REPO_OWNER_HOME" ] || die "Failed to find the home of $REPO_OWNER"
+git_repo() {
+    if [ "$REPO_OWNER" = "root" ]; then
+        git -C "$BASEDIR" "$@"
+    else
+        runuser -u "$REPO_OWNER" -- env HOME="$REPO_OWNER_HOME" git -C "$BASEDIR" "$@"
+    fi
+}
+
 # sh has already parsed this script, so changes the pull brings to it would
-# only take effect on the next run. Re-run the freshly pulled copy once.
+# only take effect on the next run. Re-run the freshly pulled copy once when
+# the pull changed it.
 if [ "${UPDATE_ALREADY_PULLED:-}" != "1" ]; then
-    git pull
-    UPDATE_ALREADY_PULLED=1 exec "$(readlink -f "$0")" "$@"
+    BEFORE=$(git_repo rev-parse HEAD) || die "Failed to read the checkout's HEAD"
+    git_repo pull --ff-only --quiet || die "git pull --ff-only failed"
+    if ! git_repo diff --quiet "$BEFORE" HEAD -- update; then
+        UPDATE_ALREADY_PULLED=1 exec "$SELF" "$@"
+    fi
 fi
 
 [ -f "$BASEDIR/.env" ] || die "Missing .env"
 
+env_value() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
 
 # The Immich library; the immich-photo-data volume and the NAS backup source.
 PHOTOS_LIBRARY=/data/photos/library
 
-[ -d "$PHOTOS_LIBRARY" ] || sudo mkdir -p "$PHOTOS_LIBRARY"
-[ -d "/data/photos/db" ] || sudo mkdir -p /data/photos/db
-[ -d "/data/photos/models" ] || sudo mkdir -p /data/photos/models
-[ -d "/data/photos/cache" ] || sudo mkdir -p /data/photos/cache
+for DIR in "$PHOTOS_LIBRARY" /data/photos/db /data/photos/models /data/photos/cache; do
+    [ -d "$DIR" ] || mkdir -p "$DIR" || die "Failed to create $DIR"
+done
 
+# An external volume bind-backed to a directory; created once, so a later run
+# leaves it (and the output) alone.
+bind_volume() {
+    docker volume inspect "$1" > /dev/null 2>&1 && return 0
+    docker volume create \
+        --opt type=none \
+        --opt o=bind \
+        --opt device="$2" \
+        "$1" > /dev/null || die "Failed to create volume $1"
+}
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device="$PHOTOS_LIBRARY" \
-  immich-photo-data
+bind_volume immich-photo-data "$PHOTOS_LIBRARY"
+bind_volume immich-database-data /data/photos/db
+bind_volume immich-model-cache /data/photos/models
+bind_volume immich-server-cache /data/photos/cache
 
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/db \
-  immich-database-data
-
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/models \
-  immich-model-cache
-
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/cache \
-  immich-server-cache
-
-sudo docker compose pull && sudo docker compose up -d
+# up -d recreates only the containers whose image or config changed;
+# --remove-orphans removes containers of services no longer in the compose
+# file (watchtower, on the first run after it was removed).
+docker compose pull --quiet || die "docker compose pull failed"
+docker compose up -d --remove-orphans || die "docker compose up failed"
+# The images a pull replaced are left untagged: remove them, as Watchtower's
+# cleanup did.
+docker image prune -f > /dev/null || die "docker image prune failed"
 
 # Ingress/egress lockdown (nftables + firewalld policies); observation mode
 # unless PHOTOS_FIREWALL_ENFORCE=true in .env. Runs after the containers
 # exist, because Docker creates the docker zone the policies refer to. See
 # README.md, "Host firewall".
-sudo "$BASEDIR/firewall/configure" || die "Failed to configure the host firewall"
+"$BASEDIR/firewall/configure" || die "Failed to configure the host firewall"
 
 # --- NAS backup (backup/immich-nas-backup); see README.md, "NAS backup".
 # After the firewall, whose egress table allows SSH to the NAS.
-env_value() {
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
-}
-
 NAS_KEY="$BASEDIR/ssh/id_immich_nas"
+NAS_KEY_CREATED=false
 if [ ! -f "$NAS_KEY" ]; then
     install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
     ssh-keygen -q -t ed25519 -N '' -C "immich-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+    NAS_KEY_CREATED=true
 fi
 
 # The backup reads the library directory behind the immich-photo-data volume.
@@ -81,28 +132,40 @@ PHOTOS_NAS_HOST=$(env_value PHOTOS_NAS_HOST)
 PHOTOS_NAS_USER=$(env_value PHOTOS_NAS_USER)
 PHOTOS_NAS_PATH=$(env_value PHOTOS_NAS_PATH)
 
-sudo install -m 755 "$BASEDIR/backup/immich-nas-backup" /usr/local/bin/immich-nas-backup || die "Failed to install the NAS backup script"
-sudo install -d -m 755 /etc/credfeto-photos || die "Failed to create /etc/credfeto-photos"
+install -m 755 "$BASEDIR/backup/immich-nas-backup" /usr/local/bin/immich-nas-backup || die "Failed to install the NAS backup script"
+install -d -m 755 /etc/credfeto-photos || die "Failed to create /etc/credfeto-photos"
 printf 'UPLOAD_LOCATION=%s\nPHOTOS_NAS_HOST=%s\nPHOTOS_NAS_USER=%s\nPHOTOS_NAS_PATH=%s\n' \
     "$UPLOAD_LOCATION" \
     "${PHOTOS_NAS_HOST:-192.168.220.18}" \
     "${PHOTOS_NAS_USER:-bk-immich}" \
-    "${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}" |
-    sudo tee /etc/credfeto-photos/immich-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
+    "${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}" > /etc/credfeto-photos/immich-nas-backup.env || die "Failed to write the NAS backup settings"
 sed -e "s|@REPO_DIR@|$BASEDIR|" \
     -e "s|@UPLOAD_LOCATION@|$UPLOAD_LOCATION|" \
-    "$BASEDIR/systemd/immich-nas-backup.service" |
-    sudo tee /etc/systemd/system/immich-nas-backup.service > /dev/null || die "Failed to install immich-nas-backup.service"
-sudo install -m 644 "$BASEDIR/systemd/immich-nas-backup.timer" /etc/systemd/system/immich-nas-backup.timer || die "Failed to install immich-nas-backup.timer"
-sudo systemctl daemon-reload
-sudo systemctl enable immich-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable immich-nas-backup.timer"
-# restart, not just enable --now: an already-active timer keeps its old
-# schedule otherwise.
-sudo systemctl restart immich-nas-backup.timer || die "Failed to start immich-nas-backup.timer"
+    "$BASEDIR/systemd/immich-nas-backup.service" > /etc/systemd/system/immich-nas-backup.service || die "Failed to install immich-nas-backup.service"
+install -m 644 "$BASEDIR/systemd/immich-nas-backup.timer" /etc/systemd/system/immich-nas-backup.timer || die "Failed to install immich-nas-backup.timer"
 
-echo
-echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
-cat "$NAS_KEY.pub"
+# --- Scheduled update: photos-update.timer runs this script every hour; see
+# README.md, "Updates".
+UPDATE_MINUTE=$("$BASEDIR/systemd/update-minute" "$BASEDIR/.env") || die "Failed to work out the update minute"
+sed -e "s|@REPO_DIR@|$BASEDIR|" \
+    "$BASEDIR/systemd/photos-update.service" > /etc/systemd/system/photos-update.service || die "Failed to install photos-update.service"
+sed -e "s|@UPDATE_MINUTE@|$UPDATE_MINUTE|" \
+    "$BASEDIR/systemd/photos-update.timer" > /etc/systemd/system/photos-update.timer || die "Failed to install photos-update.timer"
+
+systemctl daemon-reload || die "systemctl daemon-reload failed"
+for UNIT in immich-nas-backup.timer photos-update.timer; do
+    systemctl enable "$UNIT" > /dev/null 2>&1 || die "Failed to enable $UNIT"
+    # restart, not just enable --now: an already-active timer keeps its old
+    # schedule otherwise.
+    systemctl restart "$UNIT" || die "Failed to start $UNIT"
+done
+
+# Only when it is new or someone is watching: the timer runs this hourly.
+if [ "$NAS_KEY_CREATED" = "true" ] || [ -t 1 ]; then
+    echo
+    echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
+    cat "$NAS_KEY.pub"
+fi
 
 # --- nginx host names and certificate: rendered from PHOTOS_HOSTNAMES in .env.
 "$BASEDIR/nginx/configure" || die "Failed to render the nginx host names and certificate"

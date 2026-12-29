@@ -28,6 +28,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Host egress firewall is one atomically loaded nftables table instead of firewalld policies
 - GitHub Actions - use shared commit action in update-egress-ranges workflow
 - Immich v4 (passkeys) and Postgres 19; all data and cache mounts are external named volumes
+- Hourly photos-update.timer runs ./update at UPDATE_MINUTE, replacing Watchtower
 ### Deprecated
 ### Removed
 - Unused photos-backup units
