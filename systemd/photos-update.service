@@ -1,19 +1,17 @@
 [Unit]
-Description=Update the photos host from its repo: git pull, images, compose up
+Description=Update the photos host from its repo and images (./update)
 Wants=network-online.target
 After=network-online.target docker.service
 
-# ../update installs this with @REPO_DIR@ filled in.
 [Service]
 Type=oneshot
-# Root: docker, the firewall and the systemd units. ../update runs git as
-# the checkout's owner.
-User=root
-WorkingDirectory=@REPO_DIR@
-# One run at a time: a run by hand takes the same lock (keep the path in
-# sync with ../update), and PHOTOS_UPDATE_LOCKED tells ../update that it is
-# already held. A run that finds it held fails at once rather than queueing.
+# The lock a manual ./update takes too, so the two never overlap. A run that
+# finds it held is skipped (exit 75) rather than failed. ../update installs
+# /usr/local/sbin/photos-update as a symlink to itself; keep the lock path in
+# sync with ../update.
+ExecStart=/usr/bin/flock -n -E 75 /run/photos-update.lock /usr/local/sbin/photos-update
+SuccessExitStatus=75
 Environment=PHOTOS_UPDATE_LOCKED=1
-ExecStart=/usr/bin/flock -n /run/photos-update.lock @REPO_DIR@/update
-# Room for a large image pull; a hung run must not block the next slots.
+Environment=PHOTOS_UPDATE_TRIGGER=timer
+# Room for a large image pull; a hung run must not hold the lock for ever.
 TimeoutStartSec=45min

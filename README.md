@@ -35,7 +35,8 @@ Only the library has a disk of its own; the database, the model cache and the se
 1. Pulls the checkout with `git pull --ff-only`, as the checkout's owner, and runs the pulled `update` once more when the pull changed it.
 2. Creates any missing data directories and volumes (see "Storage").
 3. Runs `docker compose pull`, then `docker compose up -d --remove-orphans`, which recreates only the containers whose image or config changed, and removes the images a pull replaced.
-4. Re-applies the host firewall, the NAS backup units, the update units and the nginx config.
+4. Installs the NAS backup and update units when they changed.
+5. On a manual run, or when the checkout is at a commit `update` has not applied yet (the firewall sync timer pulls it too), re-applies the host firewall, the NAS backup settings and the nginx config. A timer run with nothing new stops after step 4.
 
 When nothing changed, a run recreates nothing. Any failed step makes it exit non-zero, so a failed run shows in `systemctl --failed` until the next one succeeds.
 
@@ -45,15 +46,15 @@ The timer fires at `HH:MM:00` every hour, with no random delay, and a slot misse
 - When that is unset, the minute field of the host's old `WATCHTOWER_SCHEDULE`, so each host keeps its old Watchtower slot: 6 fields with seconds first (`0 17 * * * *`) or 5 fields (`17 * * * *`) both give 17.
 - When neither is set, 48, the old Watchtower default.
 
-A minute that is not a single number (such as `*/15` or `@hourly`) stops `update` with an error; set `UPDATE_MINUTE` then. `systemd/update-minute` works the minute out, and `update` rewrites and restarts the timer on every run, so a change to `.env` takes effect on the next run.
+A minute that is not a single number (such as `*/15` or `@hourly`) stops `update` with an error; set `UPDATE_MINUTE` then. `systemd/update-minute` works the minute out, and `update` renders the timer on every run and reinstalls and restarts it when it changed, so a change to `.env` takes effect on the next run.
 
-To update by hand, run `./update` from the checkout as a user with sudo (it asks for the password once and re-runs itself as root) or as root, or start the service:
+To update by hand, run `./update` from the checkout as a user with sudo (each step that needs root goes through sudo) or as root, or start the service:
 
 ```sh
 sudo systemctl start photos-update.service
 ```
 
-Both take `/run/photos-update.lock`, so a manual run and the timer never overlap: a manual run started while another holds the lock says so and stops, and a timer run that finds it held fails at once. To see the schedule and the last runs:
+Both take `/run/photos-update.lock`, so a manual run and the timer never overlap: a manual run started while another holds the lock says so and stops, and a timer run that finds it held is skipped (exit 75, which the service counts as success). To see the schedule and the last runs:
 
 ```sh
 systemctl list-timers photos-update.timer
