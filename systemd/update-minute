@@ -1,0 +1,61 @@
+#! /bin/sh
+# Prints the minute past the hour (00-59) at which photos-update.timer runs
+# ../update, read from the .env file given as the only argument:
+#
+#   1. UPDATE_MINUTE, when set;
+#   2. else the minute field of the host's old Watchtower schedule,
+#      WATCHTOWER_SCHEDULE: 6 cron fields with seconds first
+#      ("0 17 * * * *" gives 17) or 5 fields ("17 * * * *" gives 17), so a
+#      host keeps its old staggered slot without an .env edit;
+#   3. else 48, the old Watchtower default ("0 48 * * * *").
+#
+# A minute that is not a single number from 0 to 59 (such as "*/15" or
+# "@hourly") is an error: set UPDATE_MINUTE instead.
+
+set -eu
+
+# Keep in sync with README.md, "Updates".
+DEFAULT_MINUTE=48
+
+die() {
+    echo "update-minute: $*" >&2
+    exit 1
+}
+
+[ "$#" -eq 1 ] || die "usage: update-minute <path to .env>"
+ENV_FILE=$1
+
+env_value() {
+    [ -f "$ENV_FILE" ] || return 0
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
+
+MINUTE=$(env_value UPDATE_MINUTE)
+SOURCE="UPDATE_MINUTE"
+if [ -z "$MINUTE" ]; then
+    SCHEDULE=$(env_value WATCHTOWER_SCHEDULE)
+    if [ -n "$SCHEDULE" ]; then
+        SOURCE="WATCHTOWER_SCHEDULE \"$SCHEDULE\""
+        FIELDS=$(echo "$SCHEDULE" | awk '{ print NF }')
+        case "$FIELDS" in
+            6) MINUTE=$(echo "$SCHEDULE" | awk '{ print $2 }') ;;
+            5) MINUTE=$(echo "$SCHEDULE" | awk '{ print $1 }') ;;
+            *) die "$SOURCE has $FIELDS fields, not 5 or 6: set UPDATE_MINUTE in .env" ;;
+        esac
+    else
+        SOURCE="the default"
+        MINUTE=$DEFAULT_MINUTE
+    fi
+fi
+
+# A number from 0 to 59, leading zeros dropped ("07" is 7, "00" is 0).
+case "$MINUTE" in
+    *[!0-9]* | "") die "$SOURCE: minute \"$MINUTE\" is not a number from 0 to 59: set UPDATE_MINUTE in .env" ;;
+esac
+TRIMMED=$(echo "$MINUTE" | sed 's/^0*//')
+case "${TRIMMED:-0}" in
+    [0-9] | [1-5][0-9]) ;;
+    *) die "$SOURCE: minute \"$MINUTE\" is not a number from 0 to 59: set UPDATE_MINUTE in .env" ;;
+esac
+
+printf '%02d\n' "${TRIMMED:-0}"

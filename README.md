@@ -4,7 +4,7 @@ Immich Docker Compose config
 
 ## Immich version
 
-- Immich: both Immich images use `${IMMICH_VERSION:-release}`, so `IMMICH_VERSION` in the host's `.env` chooses the major version, and Watchtower only takes releases of that major version. The mobile apps must be v3 or newer to talk to a v4 server. The expected value in `.env`:
+- Immich: both Immich images use `${IMMICH_VERSION:-release}`, so `IMMICH_VERSION` in the host's `.env` chooses the major version, and the hourly `update` only pulls releases of that major version. The mobile apps must be v3 or newer to talk to a v4 server. The expected value in `.env`:
 
   ```sh
   # Immich major version for both Immich images
@@ -28,13 +28,40 @@ Every container mount apart from `/etc/localtime` is an external named Docker vo
 
 Only the library has a disk of its own; the database, the model cache and the server cache are on the root disk. The upgrade to Immich v4 adds a few hundred MB of cache, briefly needs about twice the database size while Postgres 19 converts it, and downloads the v2 machine learning models (roughly 1-2 GB). Once smart search and face detection work again on v4, remove the old v1 models from `/data/photos/models` so only the active revision is kept.
 
-## Watchtower update schedule
+## Updates
 
-Watchtower removes old images after updating (`WATCHTOWER_CLEANUP=true`) and updates on the cron schedule `WATCHTOWER_SCHEDULE`.
+`update` brings the host in line with the repo. `photos-update.timer` runs it once an hour (through `photos-update.service`, as root), so image, compose, `.env` and script changes all take the same path. Each run:
 
-- Default: `0 48 * * * *` (hourly, at 48 minutes past the hour).
-- The format has 6 fields, seconds first: `second minute hour day month weekday`.
-- To override it, set `WATCHTOWER_SCHEDULE` in the project's `.env`, for example `WATCHTOWER_SCHEDULE="0 7 * * * *"`.
+1. Pulls the checkout with `git pull --ff-only`, as the checkout's owner, and runs the pulled `update` once more when the pull changed it.
+2. Creates any missing data directories and volumes (see "Storage").
+3. Runs `docker compose pull`, then `docker compose up -d --remove-orphans`, which recreates only the containers whose image or config changed, and removes the images a pull replaced.
+4. Installs the NAS backup and update units when they changed.
+5. On a manual run, or when the checkout is at a commit `update` has not applied yet (the firewall sync timer pulls it too), re-applies the host firewall, the NAS backup settings and the nginx config. A timer run with nothing new stops after step 4.
+
+When nothing changed, a run recreates nothing. Any failed step makes it exit non-zero, so a failed run shows in `systemctl --failed` until the next one succeeds.
+
+The timer fires at `HH:MM:00` every hour, with no random delay, and a slot missed while the host was off is not caught up. The minute `MM` comes from `.env`:
+
+- `UPDATE_MINUTE`, a number from 0 to 59, for example `UPDATE_MINUTE=17`.
+- When that is unset, the minute field of the host's old `WATCHTOWER_SCHEDULE`, so each host keeps its old Watchtower slot: 6 fields with seconds first (`0 17 * * * *`) or 5 fields (`17 * * * *`) both give 17.
+- When neither is set, 48, the old Watchtower default.
+
+A minute that is not a single number (such as `*/15` or `@hourly`) stops `update` with an error; set `UPDATE_MINUTE` then. `systemd/update-minute` works the minute out, and `update` renders the timer on every run and reinstalls and restarts it when it changed, so a change to `.env` takes effect on the next run.
+
+To update by hand, run `./update` from the checkout as a user with sudo (each step that needs root goes through sudo) or as root, or start the service:
+
+```sh
+sudo systemctl start photos-update.service
+```
+
+Both take `/run/photos-update.lock`, so a manual run and the timer never overlap: a manual run started while another holds the lock says so and stops, and a timer run that finds it held is skipped (exit 75, which the service counts as success). To see the schedule and the last runs:
+
+```sh
+systemctl list-timers photos-update.timer
+sudo journalctl -u photos-update --since -1d
+```
+
+`git pull` runs as the checkout's owner without an SSH agent (sudo and the timer both drop it), so the owner must be able to pull `origin` without a prompt.
 
 ## Host names and certificate
 

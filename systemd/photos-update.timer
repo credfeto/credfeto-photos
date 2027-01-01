@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the photos host's ./update every hour, at this host's minute
+
+[Timer]
+# ../update fills in @UPDATE_MINUTE@ from UPDATE_MINUTE in ../.env (or the
+# old WATCHTOWER_SCHEDULE); see systemd/update-minute.
+OnCalendar=*-*-* *:@UPDATE_MINUTE@:00
+AccuracySec=1s
+# A missed slot (host off) is not caught up: the next slot is an hour away.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

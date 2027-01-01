@@ -1,108 +1,270 @@
 #! /bin/sh
-BASEDIR=$(dirname "$(readlink -f "$0")")
+# Brings this host in line with the repo: pulls the checkout (re-running
+# itself once if that changed it) and the images, starts the stack, and
+# configures the host (firewall, NAS backup, nginx, the photos-update.timer
+# that runs this script every hour).
+#
+# Run it by hand as a user with sudo, or as root. photos-update.timer runs it
+# as root every hour at UPDATE_MINUTE (see README.md, "Updates"). A manual run
+# and the timer never overlap: both hold /run/photos-update.lock.
+#
+# A manual run, or any run where the checkout is at a commit this script has
+# not applied yet, also configures the host. A run from the timer with nothing
+# new only pulls the images and recreates what changed. Any failure exits
+# non-zero, so a failed scheduled run shows in `systemctl --failed`.
+
+set -eu
 
 die() {
-    echo
-    echo "$@"
+    echo >&2
+    echo "$@" >&2
     exit 1
 }
 
-# sh has already parsed this script, so changes the pull brings to it would
-# only take effect on the next run. Re-run the freshly pulled copy once.
-if [ "${UPDATE_ALREADY_PULLED:-}" != "1" ]; then
-    git pull
-    UPDATE_ALREADY_PULLED=1 exec "$(readlink -f "$0")" "$@"
+info() {
+    echo
+    echo "$@"
+}
+
+is_root() {
+    [ "$(id -u)" -eq 0 ]
+}
+
+# Root (the timer) runs commands directly; anyone else goes through sudo.
+as_root() {
+    if is_root; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# Runs git in the checkout. As root, git runs as the checkout's owner, so a
+# scheduled pull neither trips git's safe.directory ownership check nor leaves
+# root-owned files in .git that a later pull by that user could not replace.
+git_repo() {
+    if is_root && [ "$REPO_OWNER" != "root" ]; then
+        command -v runuser > /dev/null 2>&1 || die "runuser is required to run git as $REPO_OWNER"
+        REPO_OWNER_HOME=$(getent passwd "$REPO_OWNER" | cut -d: -f6)
+        [ -n "$REPO_OWNER_HOME" ] || die "Failed to find the home of $REPO_OWNER"
+        runuser -u "$REPO_OWNER" -- env HOME="$REPO_OWNER_HOME" git -C "$BASEDIR" "$@"
+    else
+        git -C "$BASEDIR" "$@"
+    fi
+}
+
+env_value() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
+
+# Installs a unit file when it differs from the installed one. Prints its name
+# when it changed.
+install_unit() {
+    SOURCE_FILE=$1
+    UNIT=$2
+    TARGET="$SYSTEMD_DIR/$UNIT"
+
+    if [ -f "$TARGET" ] && cmp -s "$SOURCE_FILE" "$TARGET"; then
+        return
+    fi
+
+    as_root install -m 644 "$SOURCE_FILE" "$TARGET" || die "Failed to install $TARGET"
+    echo "$UNIT"
+}
+
+# Enables and starts a timer; restarts it when its units changed, since an
+# already-active timer keeps its old schedule otherwise. Restarting a timer
+# leaves a running service alone.
+ensure_timer() {
+    TIMER=$1
+    UNITS_CHANGED=$2
+
+    if [ -n "$UNITS_CHANGED" ]; then
+        as_root systemctl enable "$TIMER" > /dev/null 2>&1 || die "Failed to enable $TIMER"
+        as_root systemctl restart "$TIMER" || die "Failed to start $TIMER"
+        return
+    fi
+
+    as_root systemctl is-enabled --quiet "$TIMER" \
+        || as_root systemctl enable "$TIMER" > /dev/null 2>&1 || die "Failed to enable $TIMER"
+    as_root systemctl is-active --quiet "$TIMER" \
+        || as_root systemctl start "$TIMER" || die "Failed to start $TIMER"
+}
+
+SELF=$(readlink -f "$0")
+BASEDIR=$(dirname "$SELF")
+# Keep in sync with systemd/photos-update.service.
+LOCK_FILE=/run/photos-update.lock
+UPDATE_LINK=/usr/local/sbin/photos-update
+SYSTEMD_DIR=/etc/systemd/system
+# Keep the directory in sync with firewall/configure.
+APPLIED_HEAD_FILE=/var/lib/credfeto-photos/update-applied-head
+
+# --- One run at a time. photos-update.service takes the lock itself and sets
+# PHOTOS_UPDATE_LOCKED; a manual run takes it here and runs this script again
+# under it.
+if [ "${PHOTOS_UPDATE_LOCKED:-}" != "1" ]; then
+    command -v flock > /dev/null 2>&1 || die "flock is required"
+
+    if ! is_root; then
+        # Only root can create files in /run; anyone can lock an existing one.
+        command -v sudo > /dev/null 2>&1 || die "sudo is required"
+        sudo touch "$LOCK_FILE" || die "Failed to create $LOCK_FILE"
+    fi
+
+    RC=0
+    PHOTOS_UPDATE_LOCKED=1 flock -n -E 75 "$LOCK_FILE" "$SELF" "$@" || RC=$?
+    [ "$RC" -ne 75 ] || die "Another update is already running ($LOCK_FILE is locked)"
+    exit "$RC"
+fi
+
+cd "$BASEDIR" || die "Failed to change to $BASEDIR"
+
+command -v git > /dev/null 2>&1 || die "git is required"
+command -v docker > /dev/null 2>&1 || die "docker is required"
+is_root || command -v sudo > /dev/null 2>&1 || die "sudo is required"
+
+REPO_OWNER=$(stat -c %U "$BASEDIR/.git") || die "Failed to read the owner of $BASEDIR/.git"
+
+if is_root; then
+    # The read-only git calls root makes itself (firewall/configure records
+    # the applied commit) must not trip the safe.directory ownership check.
+    GIT_CONFIG_COUNT=1
+    GIT_CONFIG_KEY_0=safe.directory
+    GIT_CONFIG_VALUE_0="$BASEDIR"
+    export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+fi
+
+# --- Pull the checkout; a pull that changed it re-runs the new script once,
+# because sh has already parsed this one.
+if [ "${PHOTOS_UPDATE_PULLED:-}" != "1" ]; then
+    BEFORE=$(git_repo rev-parse HEAD) || die "Failed to read the checkout's HEAD"
+    git_repo pull --ff-only --quiet || die "git pull --ff-only failed"
+    AFTER=$(git_repo rev-parse HEAD) || die "Failed to read the checkout's HEAD"
+
+    if [ "$BEFORE" != "$AFTER" ]; then
+        info "Repo updated from $BEFORE to $AFTER; re-running the new ./update"
+        exec env PHOTOS_UPDATE_PULLED=1 "$SELF" "$@"
+    fi
 fi
 
 [ -f "$BASEDIR/.env" ] || die "Missing .env"
 
+# Fail before changing anything when the timer's minute is invalid.
+UPDATE_MINUTE=$("$BASEDIR/systemd/update-minute" "$BASEDIR/.env") || die "Failed to work out the update minute"
 
 # The Immich library; the immich-photo-data volume and the NAS backup source.
 PHOTOS_LIBRARY=/data/photos/library
 
-[ -d "$PHOTOS_LIBRARY" ] || sudo mkdir -p "$PHOTOS_LIBRARY"
-[ -d "/data/photos/db" ] || sudo mkdir -p /data/photos/db
-[ -d "/data/photos/models" ] || sudo mkdir -p /data/photos/models
-[ -d "/data/photos/cache" ] || sudo mkdir -p /data/photos/cache
+for DIR in "$PHOTOS_LIBRARY" /data/photos/db /data/photos/models /data/photos/cache; do
+    [ -d "$DIR" ] || as_root mkdir -p "$DIR" || die "Failed to create $DIR"
+done
 
+# An external volume bind-backed to a directory; created once, so a later run
+# leaves it (and the output) alone.
+bind_volume() {
+    as_root docker volume inspect "$1" > /dev/null 2>&1 && return 0
+    as_root docker volume create \
+        --opt type=none \
+        --opt o=bind \
+        --opt device="$2" \
+        "$1" > /dev/null || die "Failed to create volume $1"
+}
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device="$PHOTOS_LIBRARY" \
-  immich-photo-data
+bind_volume immich-photo-data "$PHOTOS_LIBRARY"
+bind_volume immich-database-data /data/photos/db
+bind_volume immich-model-cache /data/photos/models
+bind_volume immich-server-cache /data/photos/cache
 
+# up -d recreates only the containers whose image or config changed;
+# --remove-orphans removes containers of services no longer in the compose
+# file (watchtower, on the first run after it was removed).
+as_root docker compose pull --quiet || die "docker compose pull failed"
+as_root docker compose up -d --remove-orphans || die "docker compose up failed"
+# The images a pull replaced are left untagged: remove them, as Watchtower's
+# cleanup did. Only dangling images (no -a), so nothing in use or tagged goes.
+as_root docker image prune -f > /dev/null || die "docker image prune failed"
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/db \
-  immich-database-data
+# --- Units: the NAS backup timer and photos-update.timer (which runs this
+# script every hour; see README.md, "Updates"). Rendered on every run, so a
+# new UPDATE_MINUTE in .env takes effect on the next run, but installed and
+# reloaded only when they changed.
+# The backup reads the library directory behind the immich-photo-data volume.
+UPLOAD_LOCATION=$(readlink -f "$PHOTOS_LIBRARY")
+RENDER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/photos-update.XXXXXX") || die "Failed to create a temporary directory"
+trap 'rm -rf "$RENDER_DIR"' EXIT HUP INT TERM
+sed -e "s|@REPO_DIR@|$BASEDIR|" \
+    -e "s|@UPLOAD_LOCATION@|$UPLOAD_LOCATION|" \
+    "$BASEDIR/systemd/immich-nas-backup.service" > "$RENDER_DIR/immich-nas-backup.service" || die "Failed to render immich-nas-backup.service"
+sed -e "s|@UPDATE_MINUTE@|$UPDATE_MINUTE|" \
+    "$BASEDIR/systemd/photos-update.timer" > "$RENDER_DIR/photos-update.timer" || die "Failed to render photos-update.timer"
 
+as_root ln -sfn "$SELF" "$UPDATE_LINK" || die "Failed to link $UPDATE_LINK"
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/models \
-  immich-model-cache
+BACKUP_CHANGED=$(install_unit "$RENDER_DIR/immich-nas-backup.service" immich-nas-backup.service)
+BACKUP_CHANGED="$BACKUP_CHANGED$(install_unit "$BASEDIR/systemd/immich-nas-backup.timer" immich-nas-backup.timer)"
+UPDATE_CHANGED=$(install_unit "$BASEDIR/systemd/photos-update.service" photos-update.service)
+UPDATE_CHANGED="$UPDATE_CHANGED$(install_unit "$RENDER_DIR/photos-update.timer" photos-update.timer)"
 
+rm -rf "$RENDER_DIR"
+trap - EXIT HUP INT TERM
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/photos/cache \
-  immich-server-cache
+if [ -n "$BACKUP_CHANGED$UPDATE_CHANGED" ]; then
+    as_root systemctl daemon-reload || die "systemctl daemon-reload failed"
+fi
+ensure_timer immich-nas-backup.timer "$BACKUP_CHANGED"
+ensure_timer photos-update.timer "$UPDATE_CHANGED"
 
-sudo docker compose pull && sudo docker compose up -d
+# --- Host configuration. firewall/sync pulls this checkout too, so "new
+# commits" means a HEAD this script has not applied yet, not just what this
+# run's pull brought. It runs on a manual run or when there is something new;
+# a scheduled run with nothing new stops after the images.
+HEAD=$(git_repo rev-parse HEAD) || die "Failed to read the checkout's HEAD"
+APPLIED=$(cat "$APPLIED_HEAD_FILE" 2> /dev/null || true)
+
+if [ "$HEAD" = "$APPLIED" ] && [ "${PHOTOS_UPDATE_TRIGGER:-manual}" = "timer" ]; then
+    exit 0
+fi
 
 # Ingress/egress lockdown (nftables + firewalld policies); observation mode
 # unless PHOTOS_FIREWALL_ENFORCE=true in .env. Runs after the containers
 # exist, because Docker creates the docker zone the policies refer to. See
 # README.md, "Host firewall".
-sudo "$BASEDIR/firewall/configure" || die "Failed to configure the host firewall"
+as_root "$BASEDIR/firewall/configure" || die "Failed to configure the host firewall"
 
 # --- NAS backup (backup/immich-nas-backup); see README.md, "NAS backup".
 # After the firewall, whose egress table allows SSH to the NAS.
-env_value() {
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
-}
-
 NAS_KEY="$BASEDIR/ssh/id_immich_nas"
-if [ ! -f "$NAS_KEY" ]; then
-    install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
-    ssh-keygen -q -t ed25519 -N '' -C "immich-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+NAS_KEY_CREATED=false
+if ! as_root test -f "$NAS_KEY"; then
+    as_root install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
+    as_root ssh-keygen -q -t ed25519 -N '' -C "immich-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+    NAS_KEY_CREATED=true
 fi
 
-# The backup reads the library directory behind the immich-photo-data volume.
-UPLOAD_LOCATION=$(readlink -f "$PHOTOS_LIBRARY")
 # Defaults: keep in sync with backup/immich-nas-backup (and, for the host,
 # firewall/configure).
 PHOTOS_NAS_HOST=$(env_value PHOTOS_NAS_HOST)
 PHOTOS_NAS_USER=$(env_value PHOTOS_NAS_USER)
 PHOTOS_NAS_PATH=$(env_value PHOTOS_NAS_PATH)
 
-sudo install -m 755 "$BASEDIR/backup/immich-nas-backup" /usr/local/bin/immich-nas-backup || die "Failed to install the NAS backup script"
-sudo install -d -m 755 /etc/credfeto-photos || die "Failed to create /etc/credfeto-photos"
+as_root install -m 755 "$BASEDIR/backup/immich-nas-backup" /usr/local/bin/immich-nas-backup || die "Failed to install the NAS backup script"
+as_root install -d -m 755 /etc/credfeto-photos || die "Failed to create /etc/credfeto-photos"
 printf 'UPLOAD_LOCATION=%s\nPHOTOS_NAS_HOST=%s\nPHOTOS_NAS_USER=%s\nPHOTOS_NAS_PATH=%s\n' \
     "$UPLOAD_LOCATION" \
     "${PHOTOS_NAS_HOST:-192.168.220.18}" \
     "${PHOTOS_NAS_USER:-bk-immich}" \
-    "${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}" |
-    sudo tee /etc/credfeto-photos/immich-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
-sed -e "s|@REPO_DIR@|$BASEDIR|" \
-    -e "s|@UPLOAD_LOCATION@|$UPLOAD_LOCATION|" \
-    "$BASEDIR/systemd/immich-nas-backup.service" |
-    sudo tee /etc/systemd/system/immich-nas-backup.service > /dev/null || die "Failed to install immich-nas-backup.service"
-sudo install -m 644 "$BASEDIR/systemd/immich-nas-backup.timer" /etc/systemd/system/immich-nas-backup.timer || die "Failed to install immich-nas-backup.timer"
-sudo systemctl daemon-reload
-sudo systemctl enable immich-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable immich-nas-backup.timer"
-# restart, not just enable --now: an already-active timer keeps its old
-# schedule otherwise.
-sudo systemctl restart immich-nas-backup.timer || die "Failed to start immich-nas-backup.timer"
+    "${PHOTOS_NAS_PATH:-/volume2/Photos/Immich}" | as_root tee /etc/credfeto-photos/immich-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
 
-echo
-echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
-cat "$NAS_KEY.pub"
+# Only when it is new or someone is watching: the timer runs this hourly.
+if [ "$NAS_KEY_CREATED" = "true" ] || [ -t 1 ]; then
+    echo
+    echo "NAS backup public key (add it to ${PHOTOS_NAS_USER:-bk-immich}'s authorized_keys on the NAS):"
+    as_root cat "$NAS_KEY.pub"
+fi
 
 # --- nginx host names and certificate: rendered from PHOTOS_HOSTNAMES in .env.
-"$BASEDIR/nginx/configure" || die "Failed to render the nginx host names and certificate"
+as_root "$BASEDIR/nginx/configure" || die "Failed to render the nginx host names and certificate"
+
+as_root install -d -m 755 "$(dirname "$APPLIED_HEAD_FILE")" || die "Failed to create $(dirname "$APPLIED_HEAD_FILE")"
+printf '%s\n' "$HEAD" | as_root tee "$APPLIED_HEAD_FILE" > /dev/null || die "Failed to record the applied commit"
