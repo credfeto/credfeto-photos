@@ -5,8 +5,8 @@
 # that runs this script every hour).
 #
 # Run it by hand as a user with sudo, or as root. photos-update.timer runs it
-# as root every hour at UPDATE_MINUTE (see README.md, "Updates"). A manual run
-# and the timer never overlap: both hold /run/photos-update.lock.
+# as root every hour at UPDATE_MINUTE (see README.md, "Updates"). A manual run,
+# the timer and firewall/sync never overlap: all hold /run/photos-update.lock.
 #
 # A manual run, or any run where the checkout is at a commit this script has
 # not applied yet, also configures the host. A run from the timer with nothing
@@ -93,7 +93,7 @@ ensure_timer() {
 
 SELF=$(readlink -f "$0")
 BASEDIR=$(dirname "$SELF")
-# Keep in sync with systemd/photos-update.service.
+# Keep in sync with systemd/photos-update.service and firewall/sync.
 LOCK_FILE=/run/photos-update.lock
 UPDATE_LINK=/usr/local/sbin/photos-update
 SYSTEMD_DIR=/etc/systemd/system

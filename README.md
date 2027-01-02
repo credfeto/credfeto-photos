@@ -54,7 +54,7 @@ To update by hand, run `./update` from the checkout as a user with sudo (each st
 sudo systemctl start photos-update.service
 ```
 
-Both take `/run/photos-update.lock`, so a manual run and the timer never overlap: a manual run started while another holds the lock says so and stops, and a timer run that finds it held is skipped (exit 75, which the service counts as success). To see the schedule and the last runs:
+Both take `/run/photos-update.lock`, and so does `photos-firewall-sync`, so no two of them pull the checkout at once: a manual run started while another holds the lock says so and stops, a timer run waits up to 2 minutes for the lock and is skipped if it is still held (exit 75, which the service counts as success), and a firewall-sync run that finds it held skips (the update applies the firewall itself). To see the schedule and the last runs:
 
 ```sh
 systemctl list-timers photos-update.timer
@@ -93,7 +93,7 @@ Ingress is an nftables table of its own (`firewall/ingress.nft.template`, loaded
 Two timers keep it current:
 
 - `photos-egress-refresh.timer` (30 seconds after boot, then every 10 minutes) rebuilds the table's address sets for destinations without a stable address: names resolved from DNS (a name that does not resolve keeps its last good addresses), plus GitHub's and Cloudflare's published ranges (`firewall/github-egress-ranges` and `firewall/cloudflare-egress-ranges`). It only loads the table when it differs from the loaded one.
-- `photos-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. Container changes still wait for `update`.
+- `photos-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. It holds the `update` lock while it runs and skips when `update` is running. Container changes still wait for `update`.
 
 The `Repo: Update egress ranges` workflow regenerates the two range files daily and commits any change to main, refusing a list that has shrunk by more than a fifth.
 

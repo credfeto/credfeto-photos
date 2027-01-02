@@ -5,11 +5,13 @@ After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-# The lock a manual ./update takes too, so the two never overlap. A run that
-# finds it held is skipped (exit 75) rather than failed. ../update installs
+# The lock a manual ./update and firewall/sync take too, so no two of them
+# pull the checkout at once. A run waits up to 2 minutes for a firewall-sync
+# run to finish; one that still finds it held (a long manual ./update) is
+# skipped (exit 75) rather than failed. ../update installs
 # /usr/local/sbin/photos-update as a symlink to itself; keep the lock path in
-# sync with ../update.
-ExecStart=/usr/bin/flock -n -E 75 /run/photos-update.lock /usr/local/sbin/photos-update
+# sync with ../update and ../firewall/sync.
+ExecStart=/usr/bin/flock -w 120 -E 75 /run/photos-update.lock /usr/local/sbin/photos-update
 SuccessExitStatus=75
 Environment=PHOTOS_UPDATE_LOCKED=1
 Environment=PHOTOS_UPDATE_TRIGGER=timer
