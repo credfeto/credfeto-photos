@@ -7,6 +7,9 @@
 # the daily egress-ranges commit). It does not run the full ../update:
 # container and compose changes still wait for that.
 #
+# A run that finds ../update running skips: that run pulls and applies the
+# firewall itself. This run holds the same lock, so the two never pull at once.
+#
 # Runs as root via photos-firewall-sync.timer, which ./configure installs.
 
 set -eu
@@ -20,9 +23,19 @@ die() {
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_DIR="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
+# Keep in sync with ../update.
+UPDATE_LOCK_FILE="/run/photos-update.lock"
 # Keep in sync with ./configure.
 APPLIED_HEAD_FILE="/var/lib/credfeto-photos/firewall-applied-head"
 FIREWALL_PATH="firewall"
+
+# Skip while ../update runs; hold its lock for the rest of this run so an
+# update does not pull at the same time.
+exec 8> "${UPDATE_LOCK_FILE}"
+if ! flock -n 8; then
+    echo "firewall-sync: ./update is running; skipping"
+    exit 0
+fi
 
 # Refresh the table BEFORE the pull: the pull itself needs github.com, whose
 # address rotates often, so a stale set would block the fetch that keeps this
